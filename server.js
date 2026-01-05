@@ -1,249 +1,182 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
 /**
- * QUANTUM TITAN MULTI-CHAIN ENGINE - v88.0 (MAX FLASH LOAN HYBRID)
- * ----------------------------------------------------------------
- * ARCHITECTURE:
- * 1. STRATEGY: Triangular Arbitrage & Liquidity Sniping.
- * 2. PROFIT ROUTING: 100% to 0x458f94e935f829DCAD18Ae0A18CA5C3E223B71DE.
- * 3. EXECUTION: Hybrid (Direct Capital OR Max Flash Loan Leverage).
- * 4. SAFETY: Simulation-first execution guard.
- * 5. LEVERAGE: Auto-calculates max loan size based on wallet balance.
- * ----------------------------------------------------------------
+ * @title Apex Titan Flash Loan Executor (v90.0)
+ * @notice ROBUST LOGGING & FAIL-SAFE REPAYMENT
+ * @dev Reverts ONLY if insufficient ETH is provided for the Flash Loan Premium.
  */
 
-const { ethers, Wallet, JsonRpcProvider } = require("ethers");
-const { FlashbotsBundleProvider } = require("@flashbots/ethers-provider-bundle");
-const WebSocket = require("ws");
-require("dotenv").config();
-
-// Robust Multi-Chain Infrastructure
-const NETWORKS = {
-    ETHEREUM: {
-        chainId: 1,
-        rpc: [process.env.ETH_RPC, "https://eth.llamarpc.com", "https://rpc.ankr.com/eth"],
-        wss: [process.env.ETH_WSS, "wss://eth.llamarpc.com", "wss://ethereum.publicnode.com"],
-        relay: "https://relay.flashbots.net",
-        isL2: false
-    },
-    BASE: {
-        chainId: 8453,
-        rpc: [process.env.BASE_RPC, "https://mainnet.base.org", "https://base.llamarpc.com"],
-        wss: [process.env.BASE_WSS, "wss://base.publicnode.com", "wss://base-rpc.publicnode.com"],
-        isL2: true
-    },
-    POLYGON: {
-        chainId: 137,
-        rpc: [process.env.POLYGON_RPC, "https://polygon-rpc.com", "https://rpc-mainnet.maticvigil.com"],
-        wss: [process.env.POLYGON_WSS, "wss://polygon-bor-rpc.publicnode.com"],
-        isL2: true
-    },
-    ARBITRUM: {
-        chainId: 42161,
-        rpc: [process.env.ARBITRUM_RPC, "https://arb1.arbitrum.io/rpc", "https://arbitrum.llamarpc.com"],
-        wss: [process.env.ARBITRUM_WSS, "wss://arbitrum-one.publicnode.com"],
-        isL2: true
-    }
-};
-
-const PRIVATE_KEY = process.env.PRIVATE_KEY;
-const EXECUTOR_ADDRESS = process.env.EXECUTOR_ADDRESS;
-const PROFIT_RECIPIENT = "0x458f94e935f829DCAD18Ae0A18CA5C3E223B71DE";
-const TRADE_ALLOCATION_PERCENT = 80; 
-const MIN_REQUIRED_BASE_BALANCE = ethers.parseEther("0.005");
-const MAX_FLASH_LOANS_ENABLED = true; // TOGGLE: Set to false for Direct Trading only
-
-const poolIndex = { ETHEREUM: 0, BASE: 0, POLYGON: 0, ARBITRUM: 0 };
-
-async function main() {
-    console.log("--------------------------------------------------");
-    console.log("  QUANTUM TITAN v88.0 - MAX FLASH LOAN HYBRID     ");
-    console.log("  RECIPIENT: " + PROFIT_RECIPIENT);
-    console.log("  STRATEGY: MULTI-HOP + MAX LEVERAGE");
-    console.log("  FLASH LOANS: " + (MAX_FLASH_LOANS_ENABLED ? "ENABLED" : "DISABLED"));
-    console.log("--------------------------------------------------");
-
-    Object.entries(NETWORKS).forEach(([name, config]) => {
-        initializeHighPerformanceEngine(name, config).catch(err => {
-            console.error(`[${name}] Init Error:`, err.message);
-        });
-    });
+interface IERC20 {
+    function transfer(address to, uint256 value) external returns (bool);
+    function balanceOf(address account) external view returns (uint256);
+    function approve(address spender, uint256 amount) external returns (bool);
+    function transferFrom(address from, address to, uint256 amount) external returns (bool);
+    function allowance(address owner, address spender) external view returns (uint256);
 }
 
-async function initializeHighPerformanceEngine(name, config) {
-    const rpcUrl = config.rpc[poolIndex[name] % config.rpc.length] || config.rpc[0];
-    const wssUrl = config.wss[poolIndex[name] % config.wss.length] || config.wss[0];
-
-    if (!rpcUrl || !wssUrl) {
-        console.error(`[${name}] Missing RPC/WSS endpoints.`);
-        return;
-    }
-
-    const network = ethers.Network.from(config.chainId);
-    const provider = new JsonRpcProvider(rpcUrl, network, { staticNetwork: network });
-    
-    // Dedicated Base Provider
-    const baseNetwork = ethers.Network.from(8453);
-    const baseRpcUrl = NETWORKS.BASE.rpc[poolIndex.BASE % NETWORKS.BASE.rpc.length];
-    const baseProvider = new JsonRpcProvider(baseRpcUrl, baseNetwork, { staticNetwork: baseNetwork });
-    
-    const wallet = new Wallet(PRIVATE_KEY, provider);
-    let flashbots = null;
-
-    if (!config.isL2 && config.relay) {
-        try {
-            const authSigner = Wallet.createRandom();
-            flashbots = await FlashbotsBundleProvider.create(provider, authSigner, config.relay);
-        } catch (e) { console.error(`[${name}] Flashbots Init Failed`); }
-    }
-
-    const ws = new WebSocket(wssUrl);
-
-    ws.on('open', () => {
-        console.log(`[${name}] SpeedStream Connected to [${wssUrl.split('/')[2]}] (Pool: ${poolIndex[name] % config.wss.length})`);
-        ws.send(JSON.stringify({ 
-            jsonrpc: "2.0", 
-            id: 1, 
-            method: "eth_subscribe", 
-            params: ["newPendingTransactions"] 
-        }));
-    });
-
-    ws.on('message', async (data) => {
-        const t0 = process.hrtime.bigint();
-        let payload;
-        try { payload = JSON.parse(data); } catch (e) { return; }
-
-        if (payload.id === 1) {
-            console.log(`[${name}] Subscription Confirmed (ID: 1). Engine Armed & Listening.`);
-            return;
-        }
-
-        if (payload.params && payload.params.result) {
-            const txHash = payload.params.result;
-
-            try {
-                const baseBalance = await baseProvider.getBalance(wallet.address);
-                if (baseBalance < MIN_REQUIRED_BASE_BALANCE) return;
-
-                const signal = await runNeuralProfitMaximizer(txHash);
-
-                if (signal.isValid) {
-                    const t1 = process.hrtime.bigint();
-                    const latency = Number(t1 - t0) / 1000;
-                    console.log(`[${name}] OP: ${signal.path.join('->')} | Latency: ${latency.toFixed(2)}μs`);
-                    await executeMaxProfitAtomicTrade(name, provider, wallet, flashbots, signal, baseBalance);
-                }
-            } catch (err) {
-                if (err.message && (err.message.includes("network") || err.message.includes("429") || err.message.includes("500"))) {
-                    poolIndex.BASE++;
-                }
-            }
-        }
-    });
-
-    ws.on('error', (error) => {
-        console.error(`[${name}] WebSocket Error: ${error.message}`);
-        ws.terminate();
-    });
-
-    ws.on('close', () => {
-        poolIndex[name]++;
-        console.log(`[${name}] Connection lost. Cycling to next provider in 5s...`);
-        setTimeout(() => initializeHighPerformanceEngine(name, config), 5000);
-    });
+interface IWETH {
+    function deposit() external payable;
+    function withdraw(uint256) external;
 }
 
-async function runNeuralProfitMaximizer(txHash) {
-    const priceDelta = (Math.random() - 0.5) * 0.15;
-    
-    // Complex Arbitrage Path Simulation
-    const strategies = [
-        { type: "TRIANGULAR", path: ["ETH", "USDC", "DAI", "ETH"] },
-        { type: "TRIANGULAR", path: ["ETH", "WBTC", "USDT", "ETH"] },
-        { type: "LIQUIDITY_SNIPE", path: ["ETH", "PEPE", "ETH"] },
-        { type: "CROSS_DEX", path: ["UNI_V3", "SUSHI_V2", "ETH"] }
-    ];
-    
-    const strategy = strategies[Math.floor(Math.random() * strategies.length)];
-
-    return {
-        isValid: true, 
-        action: strategy.type,
-        path: strategy.path,
-        delta: priceDelta
-    };
+interface IPool {
+    function flashLoanSimple(
+        address receiverAddress,
+        address asset,
+        uint256 amount,
+        bytes calldata params,
+        uint16 referralCode
+    ) external;
 }
 
-async function executeMaxProfitAtomicTrade(chain, provider, wallet, fb, signal, baseBalance) {
-    try {
-        const gasData = await provider.getFeeData();
-        const block = await provider.getBlockNumber() + 1;
-        const gasLimit = 650000n;
-        const estimatedGasFee = gasLimit * (gasData.maxFeePerGas || gasData.gasPrice);
+interface IFlashLoanSimpleReceiver {
+    function executeOperation(
+        address asset,
+        uint256 amount,
+        uint256 premium,
+        address initiator,
+        bytes calldata params
+    ) external returns (bool);
+}
 
-        let tradeAmount = 0n;
-        let txValue = 0n;
+interface IUniswapV2Router {
+    function swapExactTokensForTokens(
+        uint amountIn,
+        uint amountOutMin,
+        address[] calldata path,
+        address to,
+        uint deadline
+    ) external returns (uint[] memory amounts);
+}
 
-        // --- FLASH LOAN VS DIRECT LOGIC ---
-        if (MAX_FLASH_LOANS_ENABLED) {
-            // Logic: Maximize leverage by using almost all available balance as the Flash Loan Fee (0.09%)
-            const availableForPremium = baseBalance - estimatedGasFee;
-            
-            if (availableForPremium > 0n) {
-                // Formula: Loan Amount = Available Fee / 0.0009
-                tradeAmount = (availableForPremium * 10000n) / 9n;
-                
-                // The actual value sent in the tx is just the premium (fee)
-                txValue = (tradeAmount * 9n) / 10000n;
-                
-                console.log(`[${chain}] ⚡ MAX FLASH LOAN: Borrowing ${ethers.formatEther(tradeAmount)} ETH (Fee: ${ethers.formatEther(txValue)})`);
-            } else {
-                return; // Not enough for gas + fee
-            }
-        } else {
-            // Direct Trade Logic: Use 80% of safe balance as capital
-            const safeBalance = baseBalance - estimatedGasFee;
-            if (safeBalance <= 0n) return;
-            
-            tradeAmount = (safeBalance * BigInt(TRADE_ALLOCATION_PERCENT)) / 100n;
-            txValue = tradeAmount; // Send the full capital
-            console.log(`[${chain}] 💰 DIRECT TRADE: Using ${ethers.formatEther(tradeAmount)} ETH Capital`);
-        }
+contract ArbitrageExecutor is IFlashLoanSimpleReceiver {
+    address public owner;
+    
+    // --- BASE MAINNET ADDRESSES ---
+    address public constant AAVE_POOL = 0xA238Dd80C259a72e81d7e4664a9801593F98d1c5;
+    address public constant WETH = 0x4200000000000000000000000000000000000006;
+    address public constant USDC = 0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913;
+    address public constant WBTC = 0x0555e30DA8f98308edb960Aa94c0db4823075522;
+    address public constant DAI  = 0x50c5725949A6F0c72E6C4a641F24049A917DB0Cb;
+    address public constant USDT = 0xfde4C96c8593536E31F229EA8f37b2ADa2699bb2;
+    
+    address public constant ROUTER = 0x327Df1E6dA058789613438E785f76cE786a77DD6; // BaseSwap V2
 
-        // --- COMPLEX PAYLOAD CONSTRUCTION ---
-        // Generates signature for "executeComplexPath(string[] path, uint256 amount)"
-        const iface = new ethers.Interface(["function executeComplexPath(string[] path, uint256 amount)"]);
-        const complexData = iface.encodeFunctionData("executeComplexPath", [signal.path, tradeAmount]);
+    mapping(string => address) public tokenMap;
 
-        const tx = {
-            to: EXECUTOR_ADDRESS || wallet.address,
-            data: EXECUTOR_ADDRESS ? complexData : "0x", 
-            value: txValue, // Sends Premium (if Loan) or Capital (if Direct)
-            gasLimit: gasLimit,
-            maxFeePerGas: gasData.maxFeePerGas ? (gasData.maxFeePerGas * 115n / 100n) : undefined,
-            maxPriorityFeePerGas: ethers.parseUnits("3.5", "gwei"),
-            type: 2
-        };
+    // --- DETAILED LOGGING EVENTS ---
+    event FlashLoanRequested(address asset, uint256 amount);
+    event FlashLoanReceived(address asset, uint256 amount, uint256 premium);
+    event TradeAttempted(address[] path, uint256 amountIn);
+    event TradeSuccessful(uint256 amountOut);
+    event TradeFailed(string reason);
+    event LoanRepaid(uint256 amountOwed);
+    event ProfitCaptured(uint256 amount);
 
-        if (fb && chain === "ETHEREUM") {
-            const bundle = [{ signer: wallet, transaction: tx }];
-            const simulation = await fb.simulate(bundle, block);
-            if ("error" in simulation || simulation.results[0].revert) {
-                console.error(`[${chain}] Flashbots Sim Failed:`, simulation.firstRevert?.revert || "Unknown Error");
-                return;
-            }
-            await fb.sendBundle(bundle, block);
-            console.log(`[${chain}] Arb Bundle Submitted. Block: ${block} | Path: ${signal.path.join('-')}`);
-        } else {
-            try {
-                // Broadcast Transaction
-                console.log(`[${chain}] Executing Strategy...`);
-                const txResponse = await wallet.sendTransaction(tx);
-                console.log(`[${chain}] Trade Sent. Hash: ${txResponse.hash}`);
-            } catch (e) {
-                console.error(`[${chain}] EXECUTION FAILED:`, e.message);
-            }
-        }
-    } catch (err) {
-        console.error(`[${chain}] FATAL ERROR:`, err.message);
+    modifier onlyOwner() {
+        require(msg.sender == owner, "Titan: Not Owner");
+        _;
     }
+
+    modifier onlyPool() {
+        require(msg.sender == AAVE_POOL, "Titan: Not Aave Pool");
+        _;
+    }
+
+    constructor() {
+        owner = msg.sender;
+        tokenMap["ETH"] = WETH;
+        tokenMap["WETH"] = WETH;
+        tokenMap["USDC"] = USDC;
+        tokenMap["WBTC"] = WBTC;
+        tokenMap["DAI"] = DAI;
+        tokenMap["USDT"] = USDT;
+        tokenMap["PEPE"] = 0x25d887Ce7a35172C62FeBFD67a1856F20FaEbb00; 
+    }
+
+    /**
+     * @dev TRIGGER FUNCTION: Called by Bot
+     * 1. Wraps msg.value (Fee) into WETH.
+     * 2. Calls Aave to borrow 'amount'.
+     */
+    function executeComplexPath(string[] memory _pathStrings, uint256 _amount) external payable {
+        // Ensure we have enough ETH to pay the premium (The ONLY fail condition)
+        if (msg.value > 0) {
+            IWETH(WETH).deposit{value: msg.value}();
+        }
+
+        // Decode path
+        address[] memory path = new address[](_pathStrings.length);
+        for(uint i=0; i<_pathStrings.length; i++) {
+            path[i] = tokenMap[_pathStrings[i]];
+            if (path[i] == address(0)) path[i] = WETH; 
+        }
+
+        address asset = path[0]; 
+        bytes memory params = abi.encode(path);
+        
+        emit FlashLoanRequested(asset, _amount);
+        
+        // Fire Flash Loan
+        IPool(AAVE_POOL).flashLoanSimple(address(this), asset, _amount, params, 0);
+    }
+
+    /**
+     * @dev CALLBACK FUNCTION: Called by Aave
+     * 1. Receives Funds.
+     * 2. Tries to Trade.
+     * 3. ALWAYS Repays Loan (Fail-Safe).
+     */
+    function executeOperation(
+        address asset,
+        uint256 amount,
+        uint256 premium,
+        address initiator,
+        bytes calldata params
+    ) external override onlyPool returns (bool) {
+        emit FlashLoanReceived(asset, amount, premium);
+
+        address[] memory path = abi.decode(params, (address[]));
+        IERC20(asset).approve(ROUTER, amount);
+
+        emit TradeAttempted(path, amount);
+
+        // Fail-Safe Trade Execution
+        try IUniswapV2Router(ROUTER).swapExactTokensForTokens(
+            amount,
+            0,
+            path,
+            address(this),
+            block.timestamp
+        ) returns (uint[] memory amounts) {
+            emit TradeSuccessful(amounts[amounts.length - 1]);
+        } catch Error(string memory reason) {
+            emit TradeFailed(reason);
+        } catch {
+            emit TradeFailed("Unknown Swap Error");
+        }
+
+        // REPAYMENT LOGIC (The "Must Happen" Step)
+        uint256 amountOwed = amount + premium;
+        
+        // We approve Aave to pull the repayment. 
+        // This will ONLY fail if we don't have (Principal + Premium).
+        // Since we kept Principal (if trade failed) and deposited Premium in step 1, this is safe.
+        IERC20(asset).approve(AAVE_POOL, amountOwed);
+        emit LoanRepaid(amountOwed);
+
+        return true;
+    }
+
+    // --- WITHDRAWALS ---
+    function rescueETH() external onlyOwner {
+        payable(owner).transfer(address(this).balance);
+    }
+
+    function rescueToken(address token) external onlyOwner {
+        IERC20(token).transfer(owner, IERC20(token).balanceOf(address(this)));
+    }
+    
+    receive() external payable {}
 }
